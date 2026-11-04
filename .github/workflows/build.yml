@@ -1,0 +1,124 @@
+name: Compiler Vaultwarden pour Windows
+
+# Compile chaque nouvelle version OFFICIELLE de dani-garcia/vaultwarden et la publie ici (release + empreinte SHA-256).
+on:
+  schedule:
+    - cron: "17 4 * * *"   # tous les jours (UTC)
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Version à compiler (vide = dernière version officielle). Exemple : 1.36.0"
+        required: false
+        default: ""
+      force:
+        description: "Recompiler même si la version existe déjà"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.pick.outputs.tag }}
+      build: ${{ steps.pick.outputs.build }}
+    steps:
+      - name: Garder le dépôt actif (GitHub coupe les tâches planifiées après 60 jours sans activité)
+        uses: actions/checkout@v4
+      - name: Choisir la version
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WANT: ${{ inputs.tag }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          tag="$WANT"
+          if [ -z "$tag" ]; then
+            tag=$(gh api repos/dani-garcia/vaultwarden/releases/latest --jq .tag_name)
+          fi
+          if ! echo "$tag" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "Version inattendue : $tag" >&2; exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && [ "$FORCE" != "true" ]; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "La version $tag est déjà publiée."
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Marque d'activité (si le dernier commit a plus de 45 jours)
+        run: |
+          set -euo pipefail
+          last=$(git log -1 --format=%ct)
+          now=$(date +%s)
+          if [ $(( (now - last) / 86400 )) -ge 45 ]; then
+            date -u +"%Y-%m-%dT%H:%M:%SZ" > .derniere-verification
+            git config user.name "github-actions"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add .derniere-verification
+            git commit -m "Marque d'activité"
+            git push
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+    steps:
+      - name: Code officiel de Vaultwarden (version exacte)
+        uses: actions/checkout@v4
+        with:
+          repository: dani-garcia/vaultwarden
+          ref: ${{ env.TAG }}
+          path: src
+
+      - name: NASM (nécessaire à OpenSSL sous Windows)
+        shell: pwsh
+        run: choco install nasm -y --no-progress
+
+      - name: Rust
+        shell: pwsh
+        working-directory: src
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+
+      - name: Compiler
+        shell: pwsh
+        working-directory: src
+        run: |
+          $env:PATH = "C:\Program Files\NASM;$env:PATH"
+          cargo build --release --locked --features "sqlite,vendored_openssl"
+
+      - name: Archive + empreinte
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item src\target\release\vaultwarden.exe out\vaultwarden.exe
+          Copy-Item src\LICENSE.txt out\LICENSE.txt -ErrorAction SilentlyContinue
+          Compress-Archive -Path out\* -DestinationPath vaultwarden-windows-x64.zip -Force
+          $h = (Get-FileHash vaultwarden-windows-x64.zip -Algorithm SHA256).Hash.ToLower()
+          "$h  vaultwarden-windows-x64.zip" | Out-File -Encoding ascii vaultwarden-windows-x64.zip.sha256
+          Write-Host "SHA-256 : $h"
+
+      - name: Publier
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $h = (Get-Content vaultwarden-windows-x64.zip.sha256).Split(' ')[0]
+          $notes = "Vaultwarden $env:TAG compilé pour Windows depuis le code officiel (dani-garcia/vaultwarden, étiquette $env:TAG).`n`nSHA-256 : ``$h``"
+          gh release delete $env:TAG --repo $env:GITHUB_REPOSITORY --yes --cleanup-tag 2>$null
+          gh release create $env:TAG vaultwarden-windows-x64.zip vaultwarden-windows-x64.zip.sha256 `
+            --repo $env:GITHUB_REPOSITORY --title "Vaultwarden $env:TAG" --notes $notes --latest
