@@ -82,7 +82,7 @@ jobs:
           ref: ${{ env.TAG }}
           path: src
 
-      - name: NASM (nécessaire à OpenSSL sous Windows)
+      - name: NASM (nécessaire à OpenSSL ou aws-lc-rs sous Windows)
         shell: pwsh
         run: choco install nasm -y --no-progress
 
@@ -99,7 +99,11 @@ jobs:
         working-directory: src
         run: |
           $env:PATH = "C:\Program Files\NASM;$env:PATH"
-          cargo build --release --locked --features "sqlite,vendored_openssl"
+          # vendored_openssl n'existe plus depuis Vaultwarden 1.38.0 (OpenSSL remplacé par aws-lc-rs)
+          $features = "sqlite"
+          if (Select-String -Path Cargo.toml -Pattern '^vendored_openssl\s*=' -Quiet) { $features += ",vendored_openssl" }
+          Write-Host "Options de compilation : $features"
+          cargo build --release --locked --features $features
 
       - name: Archive + empreinte
         shell: pwsh
